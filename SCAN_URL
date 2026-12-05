@@ -1,0 +1,160 @@
+<!DOCTYPE html>
+<html lang="th">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>กล้องโทรศัพท์ · WMS</title>
+<style>
+:root{--ink:#0c1118;--panel:#131b25;--line:#263548;--text:#e6ebf2;--mute:#8996a8;--blue:#3b7bc4;--good:#62c28f;--bad:#e5897e;--amber:#c9a227}
+*{box-sizing:border-box}
+html,body{margin:0;background:var(--ink);color:var(--text);font:15px/1.5 "IBM Plex Sans Thai","Sarabun","Noto Sans Thai",system-ui,sans-serif}
+header{position:relative;padding:12px 16px 16px;background:var(--panel);border-bottom:1px solid var(--line)}
+header::after{content:"";position:absolute;left:0;right:0;bottom:0;height:4px;background:repeating-linear-gradient(-45deg,var(--amber) 0 9px,#14181e 9px 18px)}
+h1{margin:0;font-size:16px;font-weight:600}
+#camName{color:var(--mute);font-size:13px}
+main{padding:14px 16px;display:flex;flex-direction:column;gap:12px;max-width:720px;margin:0 auto}
+.screen{position:relative;background:#05080c;border:1px solid var(--line);border-radius:3px;aspect-ratio:4/3;overflow:hidden}
+video{width:100%;height:100%;object-fit:cover;display:block}
+#chip{position:absolute;left:8px;top:8px;padding:3px 10px;border-radius:2px;background:rgba(5,8,12,.78);font-size:12px}
+#chip.ok{color:var(--good)}#chip.bad{color:var(--bad)}
+button,input{font:inherit;color:var(--text);background:#1a2431;border:1px solid var(--line);border-radius:3px;padding:10px 14px;min-height:46px}
+button{cursor:pointer}button:active{background:#223044}
+button.pri{background:var(--blue);border-color:var(--blue);color:#fff;font-weight:600}
+.row{display:flex;gap:10px;flex-wrap:wrap}.row>*{flex:1 1 140px}
+section{background:var(--panel);border:1px solid var(--line);border-radius:3px;padding:12px 14px;display:flex;flex-direction:column;gap:10px}
+h2{margin:0;font-size:14px;font-weight:600}
+.fine{color:var(--mute);font-size:12px}
+#log{font-size:13px;display:flex;flex-direction:column;gap:4px;max-height:160px;overflow:auto}
+#log .ok{color:var(--good)}#log .bad{color:var(--bad)}
+.hide{display:none!important}
+</style>
+</head>
+<body>
+<header>
+  <h1>กล้องโทรศัพท์ · WMS</h1>
+  <div id="camName"></div>
+</header>
+<main>
+  <div class="screen"><video id="v" playsinline muted autoplay></video><div id="chip">ยังไม่เริ่ม</div></div>
+  <div class="row">
+    <button class="pri" id="start">เริ่มกล้อง</button>
+    <button id="flip" class="hide">สลับกล้องหน้า/หลัง</button>
+    <button id="pause" class="hide">หยุดส่งภาพ</button>
+  </div>
+  <section id="mark" class="hide">
+    <h2>บันทึกว่าของวางตรงนี้</h2>
+    <div class="fine" id="detNote"></div>
+    <div class="row"><input id="code" type="text" placeholder="รหัสพาเลท / รหัสสินค้า" autocomplete="off" autocapitalize="characters"><button id="send">วางตรงนี้</button></div>
+    <div class="fine">ใช้ได้เมื่อพาเลทหรือสินค้านั้นอยู่ในสถานะ "กำลังย้าย" (ผู้ใช้ Temporary กด "ยกพาเลทไปวาง" แล้ว) ตำแหน่งที่บันทึกคือบริเวณที่กล้องตัวนี้คลุม</div>
+  </section>
+  <section id="logBox" class="hide"><h2>ผลล่าสุด</h2><div id="log"></div></section>
+  <div class="fine" id="err"></div>
+</main>
+<script>
+(function () {
+  'use strict';
+  const $ = id => document.getElementById(id);
+  const q = new URLSearchParams(location.search);
+  const API = q.get('api') || '', TOKEN = q.get('token') || '', CAM = q.get('cam') || '';
+  const CX = Number(q.get('x')), CY = Number(q.get('y')), CR = Number(q.get('r')) || 6;
+  const FRAME_MS = 2000, MAX_CHARS = 95000;
+  let stream = null, facing = 'environment', paused = false, timerF = null, timerD = null, detector = null, wake = null;
+  const sent = new Map();
+
+  $('camName').textContent = CAM ? 'กล้อง ' + CAM : '';
+  if (!/^https:\/\//i.test(API) || !TOKEN || !CAM) {
+    $('err').textContent = 'ลิงก์ไม่ครบ กลับไปที่แท็บ "กล้อง" ในแอปแล้วกด "สร้างลิงก์สำหรับโทรศัพท์" ใหม่';
+    $('start').disabled = true;
+  }
+
+  const chip = (t, k) => { const c = $('chip'); c.textContent = t; c.className = k || ''; };
+  function log(t, k) {
+    $('logBox').classList.remove('hide');
+    const d = document.createElement('div'); d.className = k || ''; d.textContent = new Date().toLocaleTimeString('th-TH') + '  ' + t;
+    $('log').prepend(d); while ($('log').children.length > 30) $('log').lastChild.remove();
+  }
+
+  async function post(body) {
+    const payload = JSON.stringify(Object.assign({ token: TOKEN, camera: CAM }, body));
+    try {
+      const r = await fetch(API, { method: 'POST', headers: { 'Content-Type': 'text/plain;charset=utf-8' }, body: payload });
+      return await r.json();
+    } catch (e) {
+      // อ่านคำตอบไม่ได้ (ข้ามโดเมน) แต่คำขอส่งถึงเซิร์ฟเวอร์แล้ว
+      try { await fetch(API, { method: 'POST', mode: 'no-cors', headers: { 'Content-Type': 'text/plain;charset=utf-8' }, body: payload }); return { ok: true, opaque: true }; }
+      catch (e2) { return { ok: false, error: 'ส่งไม่ได้ ตรวจอินเทอร์เน็ต' }; }
+    }
+  }
+
+  const cvs = document.createElement('canvas');
+  function grab() {
+    const v = $('v'); if (!v.videoWidth) return null;
+    const w = Math.min(480, v.videoWidth), h = Math.round(w * v.videoHeight / v.videoWidth);
+    cvs.width = w; cvs.height = h; cvs.getContext('2d').drawImage(v, 0, 0, w, h);
+    for (let qlt = 0.6; qlt >= 0.2; qlt -= 0.1) { const s = cvs.toDataURL('image/jpeg', qlt); if (s.length <= MAX_CHARS) return s; }
+    return null;
+  }
+  let sending = false;
+  async function sendFrame() {
+    if (paused || sending) return;
+    const f = grab(); if (!f) return;
+    sending = true;
+    const r = await post({ frame: f });
+    sending = false;
+    if (r && r.ok) chip('กำลังส่งภาพ ' + new Date().toLocaleTimeString('th-TH'), 'ok'); else chip((r && r.error) || 'ส่งภาพไม่สำเร็จ', 'bad');
+  }
+
+  async function markHere(code) {
+    code = String(code || '').trim(); if (!code) return;
+    const j = () => (Math.random() - 0.5) * CR * 0.7;
+    const body = { code: code };
+    if (isFinite(CX) && isFinite(CY)) { body.x = CX + j(); body.y = CY + j(); } else { log('ลิงก์ไม่มีพิกัดกล้อง', 'bad'); return; }
+    const r = await post(body);
+    if (r && r.opaque) log(code + ' · ส่งแล้ว (ดูผลในแอป)', 'ok');
+    else if (r && r.ok) log(r.message || (code + ' · บันทึกแล้ว'), r.correct === false ? 'bad' : 'ok');
+    else log(code + ' · ' + ((r && r.error) || 'ไม่สำเร็จ'), 'bad');
+  }
+
+  async function detectLoop() {
+    if (!detector || paused) return;
+    try {
+      const found = await detector.detect($('v'));
+      const now = Date.now();
+      for (const b of found) {
+        const c = String(b.rawValue || '').trim();
+        if (!/^(SBT\d+-\d+|(PL|FL|VP|VF)-\d+)$/i.test(c)) continue;
+        if (sent.has(c) && now - sent.get(c) < 8000) continue;
+        sent.set(c, now); log('เห็นรหัส ' + c); markHere(c);
+      }
+    } catch (e) {}
+  }
+
+  async function open() {
+    if (stream) stream.getTracks().forEach(t => t.stop());
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: { ideal: facing }, width: { ideal: 1280 }, height: { ideal: 720 } }, audio: false });
+    } catch (e) { $('err').textContent = 'เปิดกล้องไม่ได้: ' + (e.message || e.name) + ' (ต้องอนุญาตกล้อง และเปิดผ่าน https)'; chip('เปิดกล้องไม่ได้', 'bad'); return false; }
+    $('v').srcObject = stream; await $('v').play().catch(() => {});
+    return true;
+  }
+
+  $('start').onclick = async () => {
+    if (!(await open())) return;
+    $('start').classList.add('hide'); $('flip').classList.remove('hide'); $('pause').classList.remove('hide'); $('mark').classList.remove('hide');
+    chip('กล้องพร้อม', 'ok');
+    try { wake = await navigator.wakeLock.request('screen'); } catch (e) {}
+    clearInterval(timerF); timerF = setInterval(sendFrame, FRAME_MS); setTimeout(sendFrame, 600);
+    if ('BarcodeDetector' in window) {
+      try { detector = new BarcodeDetector({ formats: ['code_128', 'qr_code', 'code_39', 'ean_13'] }); $('detNote').textContent = 'เล็งบาร์โค้ดหรือ QR ของพาเลทให้อยู่ในภาพ ระบบจะบันทึกให้เอง'; clearInterval(timerD); timerD = setInterval(detectLoop, 700); } catch (e) {}
+    }
+    if (!detector) $('detNote').textContent = 'เครื่องนี้อ่านบาร์โค้ดจากภาพไม่ได้ ใส่รหัสด้วยมือแทน';
+  };
+  $('flip').onclick = async () => { facing = facing === 'environment' ? 'user' : 'environment'; await open(); };
+  $('pause').onclick = () => { paused = !paused; $('pause').textContent = paused ? 'ส่งภาพต่อ' : 'หยุดส่งภาพ'; chip(paused ? 'หยุดส่งภาพ' : 'กำลังส่งภาพ', paused ? '' : 'ok'); };
+  $('send').onclick = () => { const c = $('code').value; $('code').value = ''; markHere(c); };
+  $('code').addEventListener('keydown', e => { if (e.key === 'Enter') $('send').click(); });
+  document.addEventListener('visibilitychange', async () => { if (document.visibilityState === 'visible' && stream) { try { wake = await navigator.wakeLock.request('screen'); } catch (e) {} } });
+})();
+</script>
+</body>
+</html>
